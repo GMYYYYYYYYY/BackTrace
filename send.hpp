@@ -2,6 +2,7 @@
 #define SEND_HPP
 
 #include <arpa/inet.h>
+#include <atomic>
 #include <bit>
 #include <boost/asio/ip/network_v6.hpp>
 #include <cstdint>
@@ -29,6 +30,7 @@
 #include "QuasiRandom.hpp"  
 #include "rate_limiter.hpp"
 #include "timestamp.hpp"
+#include "random_generator.hpp"
 
 static void checksum(void *pkt) {
   struct ip6_hdr *ip6h = (struct ip6_hdr *)pkt;
@@ -63,7 +65,8 @@ struct range {
 
 class PacketSender {
 public:
-  PacketSender(const std::string ini){
+  PacketSender(const std::string ini, RateLimiter& rate_limiter)
+      : rate_limiter_(rate_limiter) {
     boost::property_tree::ptree pt;
     boost::property_tree::ini_parser::read_ini(ini, pt);
     std::string if_name = pt.get<std::string>("Network.if_name");
@@ -76,7 +79,6 @@ public:
     std::string ip6_src_str = pt.get<std::string>("Network.src_addr");
     if (inet_pton(AF_INET6, ip6_src_str.c_str(), &this->ip6_src) != 1)
       std::abort();
-    this->rate = pt.get<uint32_t>("Option.rate");
     // 从config.ini读取txt前缀列表文件路径
     std::string prefix_list_path = pt.get<std::string>("Option.prefix_list");
     // 读取txt文件，解析所有前缀到列表中
@@ -85,7 +87,12 @@ public:
       std::abort();
     }
     uint64_t seed = std::random_device{}(); 
-    
+    this->shared_period = 1;
+    while (this->shared_period < this->prefix_list.size())
+    {
+      this->shared_period <<= 1;
+    }
+    this->prefix_selector = new LinearCongruentialGenerator(this->shared_period);
     // 创建生成器时添加调试信息
     for (size_t i = 0; i < this->prefix_list.size(); ++i) {
         const auto& prefix = this->prefix_list[i];
@@ -100,7 +107,9 @@ public:
   }
   
 
-~PacketSender() {}
+~PacketSender() {
+  delete this->prefix_selector;
+}
 
 void make(unsigned char *tx_buf, const std::string& ipv6_addr) {
     struct ip6_hdr *ip6h;
@@ -130,7 +139,11 @@ void make(unsigned char *tx_buf, const std::string& ipv6_addr) {
     checksum(ip6h);
 }
 
-void run() {
+uint64_t get_sent_packets() const {
+    return sent_packets_.load(std::memory_order_relaxed);
+}
+
+void run(const std::atomic<bool>& stop_flag) {
     int fd = socket(AF_PACKET, SOCK_DGRAM, htons(ETH_P_IPV6));
     if (fd == -1) {
       std::abort();
@@ -148,35 +161,38 @@ void run() {
     unsigned char tx_buf[1024];
     memset(&tx_buf, 0, 1024);
 
-    RateLimiter limiter(this->rate);
-    size_t generator_index = 0;  // 轮询选择生成器
-    uint64_t total_packets = 0;
+    size_t num_prefixes = this->prefix_generators.size();
  
-    while (true) {
-        bool all_generators_empty = true;
-        // 轮询所有生成器，生成有效IPv6地址
-        for (size_t i = 0; i < this->prefix_generators.size(); ++i) {
-          generator_index = (generator_index + 1) % this->prefix_generators.size();
-          auto& generator = this->prefix_generators[generator_index];
-          // 使用新的生成方法
-          std::string ipv6_addr = generator->generate_next_random_address();
-          if (!ipv6_addr.empty()) {
-            all_generators_empty = false;
-            limiter.pass();
-            this->make(tx_buf, ipv6_addr);  
-            if (sendto(fd, tx_buf,
-                       sizeof(struct ip6_hdr) + sizeof(struct icmp6_hdr), 0,
-                       (struct sockaddr *)&tx_sockaddr, sizeof(tx_sockaddr)) < 0) {
-              std::abort();
+    while (!stop_flag.load(std::memory_order_relaxed)) {
+        bool found_valid = false;
+        for (size_t attempts = 0; attempts < this->shared_period; ++attempts) {
+            if (stop_flag.load(std::memory_order_relaxed)) {
+                break;
             }
-            total_packets++;
-            break;
-          }
+            // 使用 LCG 选择前缀索引
+            this->prefix_selector->update();
+            size_t generator_index = this->prefix_selector->state % num_prefixes;
+            auto& generator = this->prefix_generators[generator_index];
+            std::string ipv6_addr = generator->generate_next_random_address();
+            
+            if (!ipv6_addr.empty()) {
+                found_valid = true;
+                rate_limiter_.pass();
+                this->make(tx_buf, ipv6_addr);  
+                if (sendto(fd, tx_buf,
+                           sizeof(struct ip6_hdr) + sizeof(struct icmp6_hdr), 0,
+                           (struct sockaddr *)&tx_sockaddr, sizeof(tx_sockaddr)) < 0) {
+                    std::abort();
+                }
+                sent_packets_.fetch_add(1, std::memory_order_relaxed);
+                break;
+            }
         }
-        if (all_generators_empty) {
-          break;  // 所有生成器都已耗尽
+        
+        if (!found_valid) {
+            break;  // 所有生成器都已耗尽
         }
-      }
+    }
     close(fd);
 }
 
@@ -185,9 +201,12 @@ private:
   int if_index;
   struct ether_addr dst_mac;
   struct in6_addr ip6_src;
-  uint32_t rate;
+  RateLimiter& rate_limiter_;
   std::vector<Prefix> prefix_list;
   std::vector<std::unique_ptr<AdaptiveQuasiRandomGenerator>> prefix_generators; 
+  LinearCongruentialGenerator* prefix_selector;
+  uint64_t shared_period{1};
+  std::atomic<uint64_t> sent_packets_{0};
   
   // 读取前缀列表文件
   std::vector<Prefix> read_prefix_list(const std::string& file_path) {
@@ -233,4 +252,5 @@ private:
      }
 };
 
-#endif
+#endif    
+
