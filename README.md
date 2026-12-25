@@ -126,13 +126,12 @@ sudo ./scan config.ini
 
 ## 文件说明
 
-| 文件 | 作用 |
-| `scan.cpp` | 主程序，创建发送和接收线程并控制运行时长 |
-| `send.hpp` | 读取前缀、生成目标并发送初始 ICMPv6 探测包 |
-| `receive.hpp` | 抓取响应、校验报文、记录结果并发起 Backwalk |
-| `QuasiRandom.hpp` | IPv6 目标地址生成器 |
-| `rate_limiter.hpp` | 发送速率限制器 |
-| `random_generator.hpp` | 线性同余选择器辅助实现 |
-| `timestamp.hpp` | 时间戳辅助函数 |
-| `config.ini` | 网络与运行参数配置 |
-| `active_prefixes.txt` | IPv6 前缀输入列表 |
+`scan.cpp` 主程序，创建发送和接收线程并控制运行时长
+`send.hpp` 读取前缀、生成目标并发送初始 ICMPv6 探测包
+`receive.hpp` 抓取响应、校验报文、记录结果并发起 Backwalk
+`QuasiRandom.hpp` IPv6 目标地址生成器
+`rate_limiter.hpp` 发送速率限制器
+`random_generator.hpp` 线性同余选择器辅助实现
+`timestamp.hpp` 时间戳辅助函数
+`config.ini` 网络与运行参数配置
+`active_prefixes.txt` IPv6 前缀输入列表
